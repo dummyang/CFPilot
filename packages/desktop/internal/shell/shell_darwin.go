@@ -33,6 +33,23 @@ static NSString* const kCFPCommandHandlerName = @"cfpilotShellCommand";
   return NO;
 }
 
+// 红点隐藏后，点 Dock 图标 / 在访达里再次双击应用 / Cmd-Tab 切回来，
+// 都应该把窗口唤回来 —— 这是 macOS 单窗口应用的默认预期。
+//
+// 本来应该实现 NSApplicationDelegate 的
+// applicationShouldHandleReopen:hasVisibleWindows:，但 NSApp 的 delegate
+// 已被托盘库（energye/systray 的 SystrayAppDelegate）占用且它没有实现
+// reopen，覆盖 delegate 会弄坏托盘。改走通知：应用被激活时若窗口
+// 不可见（且不是最小化状态，最小化由系统自己恢复），就把它置前。
+// 副作用是 Cmd-Tab 切到本应用也会唤回窗口，与多数单窗口应用一致。
+- (void)applicationDidBecomeActive:(NSNotification*)notification {
+  if (self.window == nil || [self.window isVisible] ||
+      [self.window isMiniaturized]) {
+    return;
+  }
+  [self.window makeKeyAndOrderFront:nil];
+}
+
 // 页面里的 window.cfpilotShellCommand(...) → Go。
 - (void)userContentController:(WKUserContentController*)controller
       didReceiveScriptMessage:(WKScriptMessage*)message {
@@ -50,6 +67,7 @@ static NSString* const kCFPCommandHandlerName = @"cfpilotShellCommand";
 // WKUserContentController 会强引用 handler，不 remove 就是循环引用 + 退出前
 // 一直挂着已销毁窗口的回调。
 - (void)tearDown {
+  [[NSNotificationCenter defaultCenter] removeObserver:self];
   [self.webView stopLoading];
   [self.webView.configuration.userContentController
       removeScriptMessageHandlerForName:kCFPCommandHandlerName];
@@ -132,6 +150,13 @@ bool cfpShellCreate(const char* title, const char* url, const char* script, doub
   host.window = window;
   host.webView = webView;
   gHost = host;
+
+  // 红点隐藏后靠「应用被激活」唤回窗口，见 applicationDidBecomeActive:。
+  [[NSNotificationCenter defaultCenter]
+      addObserver:host
+         selector:@selector(applicationDidBecomeActive:)
+             name:NSApplicationDidBecomeActiveNotification
+           object:nil];
 
   NSURL* target = [NSURL URLWithString:[NSString stringWithUTF8String:url]];
   if (target == nil) {
