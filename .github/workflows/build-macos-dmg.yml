@@ -1,0 +1,53 @@
+name: Build macOS DMG (manual)
+
+# 手动构建 macOS dmg 并作为 artifact 上传，不发布 Release。
+# 用于在分支上试构建（正式发布仍走 release-desktop.yml）。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+          cache-dependency-path: packages/desktop/go.sum
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 构建内核与界面
+        run: |
+          npm run build -w @cfpilot/worker-core
+          npm run build -w @cfpilot/ui
+
+      - name: 编译 + 打包（universal .app → .dmg）
+        run: node scripts/build-desktop.mjs --only darwin
+
+      - name: 校验产物
+        run: |
+          set -euo pipefail
+          ls -lh packages/desktop/dist/CFPilot.app packages/desktop/dist/*.dmg
+          DMG=$(ls packages/desktop/dist/*-macos-*.dmg | head -1)
+          [ -n "$DMG" ] || { echo "::error::没有生成 macOS dmg"; exit 1; }
+          codesign --verify --strict packages/desktop/dist/CFPilot.app
+          lipo -archs packages/desktop/dist/CFPilot.app/Contents/MacOS/CFPilot
+
+      - name: 上传 dmg（构建产物）
+        uses: actions/upload-artifact@v6
+        with:
+          name: CFPilot-macos-dmg
+          path: packages/desktop/dist/*.dmg
+          retention-days: 14
