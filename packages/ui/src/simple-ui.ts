@@ -505,7 +505,148 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
     root.querySelector('#suFailRetry')?.addEventListener('click', () => showSettingsStep())
   }
 
+  /**
+   * 部署已成功、但订阅信息暂时读不到（2026-12-17 真机复现）。
+   *
+   * 部署清单写在云端 KV 里，KV 是最终一致的：部署接口报成功后，
+   * 清单可能还要过一会儿才能被读到。旧版只轮询约 12 秒就判
+   * 「部署没成功」并让用户重试部署——既吓人又可能重复部署。
+   * 这里明确区分：部署已成功，只是还没读到；主按钮只重新读取。
+   */
+  function showDeployReadFailed(retryRead: () => void): void {
+    wizardShell(
+      4,
+      `
+      <div class="su-h">部署已成功</div>
+      <div class="su-ok">你的节点已经部署好了，不用重新部署。</div>
+      <p class="su-p">只是订阅信息还在云端同步，暂时没读到。
+      稍等一会儿点下面按钮重新读取即可；还不行就到高级模式查看。</p>
+      <div class="su-row">
+        <button type="button" class="su-btn ghost" id="suReadAdvanced">进入高级模式</button>
+        <button type="button" class="su-btn" id="suReadRetry">再试一次读取</button>
+      </div>`
+    )
+    root.querySelector('#suReadAdvanced')?.addEventListener('click', () => enterAdvanced())
+    root.querySelector('#suReadRetry')?.addEventListener('click', retryRead)
+  }
+
+  function showPreparingSubscription(): (elapsedSec: number) => void {
+    wizardShell(
+      4,
+      `
+      <div class="su-h">部署完成，正在准备你的订阅…</div>
+      <p class="su-p"><span class="su-spin"></span><span id="suPrepStatus">正在读取订阅信息…</span></p>
+      <p class="su-hint">部署清单在云端同步通常需要几秒到一两分钟，请不要关闭 App，
+      也不要重复部署。</p>
+      <ul class="su-checklist">
+        ${DEPLOY_STAGES.map((s, i) =>
+          i < DEPLOY_STAGES.length - 1
+            ? `<li class="done">✓ ${s}</li>`
+            : `<li class="doing">◐ ${s}</li>`
+        ).join('')}
+      </ul>`
+    )
+    return (elapsedSec: number) => {
+      const el = root.querySelector('#suPrepStatus')
+      if (el) {
+        el.textContent =
+          elapsedSec > 0
+            ? `正在读取订阅信息…已等待 ${elapsedSec} 秒，云端同步中。`
+            : '正在读取订阅信息…'
+      }
+    }
+  }
+
+  /** 部署前记下已有实例 KV id，部署后据此认出「本次新建的那个」 */
+  async function snapshotInstanceKvIds(): Promise<Set<string> | null> {
+    if (!accountId) return null
+    try {
+      const { options } = await api.listKvOptions(accountId)
+      return new Set(options.filter((o) => o.ownership === 'instance').map((o) => o.id))
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 认出本次部署对应的 KV。
+   *
+   * 优先用 runDeploy 同步返回的 kvNamespaceId（fresh 时后端同步建 KV
+   * 并回给界面，异步 started 响应里也带）。拿不到时才退而求其次：
+   * update 用凭据里保存的；fresh 用「部署前不存在、现在出现的实例」，
+   * 多个旧实例时绝不猜（与高级模式 autoPickKvByInstances 同一纪律）。
+   */
+  async function resolveDeployKvId(
+    mode: 'fresh' | 'update',
+    knownKvId: string,
+    beforeIds: Set<string> | null
+  ): Promise<string> {
+    if (knownKvId) return knownKvId
+    try {
+      const cred = await api.credentialsState()
+      const saved = (cred.kvNamespaceId || '').trim()
+      if (mode === 'update' && saved) return saved
+      if (mode === 'fresh' && saved && beforeIds && !beforeIds.has(saved)) return saved
+    } catch {
+      /* 继续用 KV 列表认 */
+    }
+    if (!accountId) return ''
+    try {
+      const { options } = await api.listKvOptions(accountId)
+      const instances = options.filter((o) => o.ownership === 'instance')
+      const fresh = beforeIds ? instances.filter((o) => !beforeIds.has(o.id)) : instances
+      if (fresh.length === 1) return fresh[0]!.id
+      if (beforeIds && fresh.length > 1) {
+        // 本次只会新建一个；多个新面孔时取清单时间最新的那个
+        return [...fresh].sort((a, b) => (b.at || '').localeCompare(a.at || ''))[0]!.id
+      }
+    } catch {
+      /* 认不出就返回空，靠 profile 保存的 KV 读取 */
+    }
+    return ''
+  }
+
+  /**
+   * 部署成功后等订阅信息可读：分阶段轮询约 2 分钟。
+   * 期间界面停在「正在准备你的订阅」，不判失败。
+   */
+  async function waitForHomeAfterDeploy(
+    mode: 'fresh' | 'update',
+    knownKvId: string,
+    beforeIds: Set<string> | null
+  ): Promise<boolean> {
+    const setElapsed = showPreparingSubscription()
+    const started = Date.now()
+    const tick = window.setInterval(
+      () => setElapsed(Math.floor((Date.now() - started) / 1000)),
+      1000
+    )
+    let kvId = knownKvId
+    let savedKv = false
+    try {
+      // 累计约 130 秒：先密后疏，覆盖 KV 清单传播的长尾
+      for (const delaySec of [0, 2, 3, 5, 5, 10, 10, 15, 15, 20, 20, 25]) {
+        if (delaySec > 0) await new Promise((r) => setTimeout(r, delaySec * 1000))
+        if (!kvId) kvId = await resolveDeployKvId(mode, kvId, beforeIds)
+        if (kvId && mode === 'fresh' && !savedKv) {
+          savedKv = true
+          try {
+            await api.saveCredentials({ kvNamespaceId: kvId })
+          } catch {
+            /* 保存失败不阻断：本次读取直接带 kvId */
+          }
+        }
+        if (await loadHome(kvId || undefined)) return true
+      }
+      return false
+    } finally {
+      window.clearInterval(tick)
+    }
+  }
+
   async function runSimpleDeploy(mode: 'fresh' | 'update', domain = ''): Promise<void> {
+    // fresh 部署前记下已有实例，部署后认出新建的那个 KV（见 resolveDeployKvId）
+    const beforeIds = mode === 'fresh' ? await snapshotInstanceKvIds() : null
     const setStage = showDeploying()
     setStage(0)
     const timer = window.setInterval(() => {
@@ -514,13 +655,17 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
       if (doing < DEPLOY_STAGES.length - 1) setStage(doing + 1)
     }, 25000)
 
-    const result = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+    const result = await new Promise<{ ok: boolean; error?: string; kvId: string }>((resolve) => {
       let settled = false
+      // fresh 时后端同步建 KV 并在 runDeploy 响应里回 kvNamespaceId
+      // （异步 started 响应也带）；状态事件不带，必须在这里接住，
+      // 否则部署后只能靠 profile 里保存的 KV 猜本次实例。
+      let deployKvId = ''
       const finish = (r: { ok: boolean; error?: string }) => {
         if (settled) return
         settled = true
         off()
-        resolve(r)
+        resolve({ ...r, kvId: deployKvId })
       }
       const off = api.onDeployStatus((status) => {
         if (status.purpose === 'panel-password') return
@@ -544,6 +689,7 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
           kernelVersion: '',
         })
         .then((r) => {
+          if (r.kvNamespaceId) deployKvId = r.kvNamespaceId
           if (r.started) return // 等状态事件
           if (r.ok === false || r.error) finish({ ok: false, error: r.error })
           else finish({ ok: true })
@@ -558,21 +704,20 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
       showDeployFailed(result.error || '部署失败（无详细原因）。')
       return
     }
-    setStage(DEPLOY_STAGES.length)
-    // 部署清单落盘可能稍晚，轮询几次读面板地址
-    for (let i = 0; i < 6; i++) {
-      if (await loadHome()) break
-      await new Promise((r) => setTimeout(r, 2000))
+    // 部署已成功：等订阅信息可读（云端 KV 清单传播可能超过一分钟）。
+    // 读不到也不判部署失败，更不引导重复部署，只重新读取。
+    const readUntilHome = async (): Promise<void> => {
+      if (await waitForHomeAfterDeploy(mode, result.kvId, beforeIds)) {
+        showHome(
+          mode === 'fresh'
+            ? '部署成功！用手机客户端扫下面的二维码就能用了。面板密码请保存好。'
+            : '重新部署完成。'
+        )
+      } else {
+        showDeployReadFailed(() => void readUntilHome())
+      }
     }
-    if (home) {
-      showHome(
-        mode === 'fresh'
-          ? '部署成功！用手机客户端扫下面的二维码就能用了。面板密码请保存好。'
-          : '重新部署完成。'
-      )
-    } else {
-      showDeployFailed('部署已完成，但暂时读不到面板地址。稍等片刻重开 App，或到高级模式查看。')
-    }
+    await readUntilHome()
   }
 
   async function redeploy(): Promise<void> {
@@ -585,9 +730,9 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
 
   /* ---------------- 简单主页 ---------------- */
 
-  async function loadHome(): Promise<boolean> {
+  async function loadHome(kvNamespaceId?: string): Promise<boolean> {
     try {
-      const r = await api.getDeployCredentials()
+      const r = await api.getDeployCredentials(kvNamespaceId)
       if (!r.ok) return false
       const panelUrl = (r.panelCustomUrl || r.panelUrl || '').trim()
       if (!panelUrl) return false
