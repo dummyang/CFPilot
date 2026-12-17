@@ -950,7 +950,7 @@ jobs:
           set -euo pipefail
           cd packages/android/app/build/outputs/apk/release
           SRC=$(ls *.apk | head -1)
-          mv "$SRC" "cfpilot-${{ steps.ver.outputs.version }}-android.apk"
+          mv "$SRC" "cfpilot-simple-${{ steps.ver.outputs.version }}-android.apk"
           ls -la
 
       - name: 用固定密钥签名 APK
@@ -966,8 +966,11 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "::error::缺少 ANDROID_KEYSTORE_BASE64 —— 发布 APK 必须使用固定签名密钥"
-            exit 1
+            # fork 简单版试运行：没有固定密钥时保留 Gradle debug 签名出测试包，
+            # 供真机冒烟；此包不可用于朋友分发/覆盖升级，正式分发前必须配齐 secrets。
+            echo "::warning::未配置固定签名密钥，本次 APK 为 debug 签名测试包，不可分发"
+            node scripts/sign-android-apk.mjs --verify-only packages/android/app/build/outputs/apk/release/*.apk || true
+            exit 0
           fi
           KS="$RUNNER_TEMP/cfpilot-android.keystore"
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > "$KS"
@@ -978,7 +981,7 @@ jobs:
       - name: 上传 APK（构建产物）
         uses: actions/upload-artifact@v6
         with:
-          name: CFPilot-android-${{ steps.ver.outputs.version }}
+          name: CFPilot-simple-android-${{ steps.ver.outputs.version }}
           path: packages/android/app/build/outputs/apk/release/*.apk
           retention-days: 30
 
