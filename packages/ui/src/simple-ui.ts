@@ -7,6 +7,9 @@
  *     用官方令牌模板链接预填权限，用户复制令牌粘回来。
  *   - 默认无域名（Pages 形态）；复杂界面完整保留为「高级模式」。
  *   - 部署后只有两个功能：我的订阅（二维码/链接/面板）+ 优选加速。
+ *   - 面板用系统浏览器打开：面板会话 Cookie 是 SameSite=Strict，
+ *     App 内 iframe 跨站嵌入带不上 Cookie 会登录失败（2026-12-17 真机验证），
+ *     且面板 API 无 CSRF 校验，不能靠放宽 Cookie 解决。
  *
  * 本模块自带 DOM 与样式（注入 overlay），不改 index.html 结构；
  * 高级模式就是隐藏 overlay，旧界面原样可用，并留一个返回按钮。
@@ -141,8 +144,6 @@ const CSS = `
   word-break: break-all; margin-bottom: 14px; max-width: 100%; }
 .su-home .su-row { width: 100%; margin-top: auto; }
 .su-status { font-size: 13px; color: var(--text-secondary); line-height: 1.7; min-height: 44px; margin-bottom: 12px; }
-.su-panel-frame { width: 100%; height: calc(100vh - 190px); min-height: 420px;
-  border: 1px solid var(--border); border-radius: 12px; background: #fff; }
 .su-back-pill { position: fixed; right: 18px; bottom: 18px; z-index: 901;
   background: var(--primary-fill); color: var(--primary-on-fill); border: none; border-radius: 999px;
   padding: 10px 18px; font-size: 13px; font-weight: 600; cursor: pointer;
@@ -636,9 +637,13 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
             }
             <div class="su-row">
               <button type="button" class="su-btn" id="suCopySub" ${home.subscriptionUrl ? '' : 'disabled'}>复制订阅链接</button>
-              <button type="button" class="su-btn ghost" id="suOpenPanel">打开面板</button>
+              <button type="button" class="su-btn ghost" id="suOpenPanel">浏览器打开面板</button>
             </div>
-            <p class="su-hint">若扫码后提示链接无效（可能在面板开启了签名订阅），请打开面板复制最新链接。</p>
+            <div class="su-row" style="margin-top:10px">
+              <button type="button" class="su-btn ghost" id="suCopyPanelPw" ${home.panelPassword ? '' : 'disabled'}>复制面板密码</button>
+            </div>
+            <p class="su-hint">面板会在浏览器里打开，登录时粘贴上面复制的密码。
+            若扫码后提示链接无效（可能在面板开启了签名订阅），请打开面板复制最新链接。</p>
           </div>
           <div class="su-card">
             <h2>优选加速</h2>
@@ -657,7 +662,14 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
       const ok = await copyText(home!.subscriptionUrl)
       ;(e.target as HTMLButtonElement).textContent = ok ? '已复制 ✓' : '复制失败，请手动复制'
     })
-    root.querySelector('#suOpenPanel')?.addEventListener('click', () => showPanel())
+    root.querySelector('#suOpenPanel')?.addEventListener('click', (e) => {
+      void api.openExternal(home!.panelUrl)
+      ;(e.target as HTMLButtonElement).textContent = '已在浏览器打开 ✓'
+    })
+    root.querySelector('#suCopyPanelPw')?.addEventListener('click', async (e) => {
+      const ok = await copyText(home!.panelPassword)
+      ;(e.target as HTMLButtonElement).textContent = ok ? '已复制 ✓' : '复制失败'
+    })
     root.querySelector('#suScanBtn')?.addEventListener('click', () => void runQuickScan())
   }
 
@@ -689,32 +701,6 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
       btn.disabled = false
       btn.textContent = '再优选一次'
     }
-  }
-
-  /* ---------------- App 内面板 ---------------- */
-
-  function showPanel(): void {
-    if (!home) return
-    root.innerHTML = `
-      <div class="su-wrap">${headerHtml()}
-        <div class="su-row" style="margin:14px 0">
-          <button type="button" class="su-btn ghost" id="suPanelBack" style="flex:0 0 auto">← 返回</button>
-          <button type="button" class="su-btn ghost" id="suCopyPanelPw" style="flex:0 0 auto">复制面板密码</button>
-          <button type="button" class="su-btn ghost" id="suPanelExternal" style="flex:0 0 auto">在浏览器打开</button>
-        </div>
-        <iframe class="su-panel-frame" id="suPanelFrame" src="${esc(home.panelUrl)}"
-          title="CFPilot 面板"></iframe>
-        <p class="su-hint">面板空白或登录不上时，点「在浏览器打开」兜底。</p>
-      </div>`
-    bindHeader()
-    root.querySelector('#suPanelBack')?.addEventListener('click', () => showHome())
-    root.querySelector('#suCopyPanelPw')?.addEventListener('click', async (e) => {
-      const ok = await copyText(home!.panelPassword)
-      ;(e.target as HTMLButtonElement).textContent = ok ? '已复制 ✓' : '复制失败'
-    })
-    root.querySelector('#suPanelExternal')?.addEventListener('click', () => {
-      void api.openExternal(home!.panelUrl)
-    })
   }
 
   /* ---------------- 启动判定 ---------------- */
