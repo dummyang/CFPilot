@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   isAlreadyRunningScanError,
+  isPagesDevHost,
   isScanProgressStale,
   parseSimpleScanLog,
 } from '../src/simple-ui'
@@ -46,5 +47,13 @@ describe('stale progress hint', () => {
     expect(isScanProgressStale(t0, t0 + 89_000)).toBe(false)
     expect(isScanProgressStale(t0, t0 + 90_000)).toBe(true)
     expect(isScanProgressStale(0, t0 + 999_000)).toBe(false)
+  })
+})
+
+describe('pages.dev host precheck', () => {
+  it('detects generated pages.dev data-plane host', () => {
+    expect(isPagesDevHost('cpdata.pages.dev')).toBe(true)
+    expect(isPagesDevHost('node.example.com')).toBe(false)
+    expect(isPagesDevHost('')).toBe(false)
   })
 })

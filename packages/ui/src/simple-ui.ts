@@ -217,6 +217,11 @@ export function parseSimpleScanLog(message: string): SimpleScanProgress | null {
   return null
 }
 
+/** 数据面 host 是否为 pages.dev 生成域名（无自定义域名）。 */
+export function isPagesDevHost(host: string): boolean {
+  return String(host || '').trim().toLowerCase().endsWith('.pages.dev')
+}
+
 export function isAlreadyRunningScanError(error: string): boolean {
   return String(error || '').includes('已有扫描正在进行')
 }
@@ -272,6 +277,12 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
   let scanPollTimer: number | undefined
   let scanNotRunningPolls = 0
   let scanLogSubscribed = false
+  /* 无自定义域名时数据面 host 是 *.pages.dev：探针拿它当 SNI/Host 打候选 IP，
+   * 在部分网络会被阻断（高级模式自动识别有此警告，见 renderer 与 node_host.go），
+   * 优选大概率长时间超时。简单层必须前置提示，不能让用户点完干等。 */
+  let scanHostWarning = ''
+  let scanHostChecked = false
+  let scanConfirmArmed = false
 
   const api = window.cfpilot
 
@@ -882,6 +893,7 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
             <h2>优选加速</h2>
             <p class="su-p">从你当前的网络出发，测一遍 Cloudflare 入口，
             自动换上最快的。不优选也能用默认节点。</p>
+            <div class="su-err" id="suScanHostWarn" hidden></div>
             <div class="su-status" id="suScanStatus">建议在换了网络环境（回家 / 到公司）后跑一次。</div>
             <div class="su-progress" id="suScanProgress" hidden><i id="suScanBar"></i></div>
             <div class="su-row su-scan-actions">
@@ -911,6 +923,24 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
     root.querySelector('#suScanLogs')?.addEventListener('click', () => enterAdvanced('logs'))
     renderScanUi()
     void syncScanStatusOnce()
+    void checkScanHost()
+  }
+
+  /** 前置检测数据面域名：pages.dev 生成域名时给出明确警告（不阻断，二次确认）。 */
+  async function checkScanHost(): Promise<void> {
+    if (scanHostChecked || typeof api.detectScanHost !== 'function') return
+    scanHostChecked = true
+    try {
+      const r = await api.detectScanHost()
+      if (r?.host && (isPagesDevHost(r.host) || r.source === 'pages')) {
+        scanHostWarning =
+          '当前数据面是 pages.dev 生成域名（没有绑定自定义域名）：优选探针在部分网络会被阻断，可能长时间无结果。' +
+          '建议绑定自定义域名后再优选；不优选也能用默认节点。'
+        renderScanUi()
+      }
+    } catch {
+      scanHostChecked = false
+    }
   }
 
   function scanElapsedText(): string {
@@ -926,7 +956,12 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
     const wrap = root.querySelector<HTMLElement>('#suScanProgress')
     const bar = root.querySelector<HTMLElement>('#suScanBar')
     const logsBtn = root.querySelector<HTMLButtonElement>('#suScanLogs')
+    const hostWarn = root.querySelector<HTMLElement>('#suScanHostWarn')
     if (!btn || !status) return
+    if (hostWarn) {
+      hostWarn.hidden = !scanHostWarning
+      hostWarn.textContent = scanHostWarning
+    }
     const running = scanState.phase === 'running' || scanState.phase === 'stopping'
     const stale = running && isScanProgressStale(scanState.lastProgressAt, Date.now())
     const stopSlow =
@@ -960,9 +995,11 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
     btn.disabled = running
     btn.textContent = running
       ? '优选进行中…'
-      : scanState.phase === 'idle'
-        ? '开始优选'
-        : '再优选一次'
+      : scanConfirmArmed
+        ? '仍要试一次'
+        : scanState.phase === 'idle'
+          ? '开始优选'
+          : '再优选一次'
     if (stopBtn) {
       stopBtn.hidden = !running
       stopBtn.disabled = scanState.phase === 'stopping'
@@ -1093,6 +1130,14 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
 
   async function runQuickScan(): Promise<void> {
     if (scanState.phase === 'running' || scanState.phase === 'stopping') return
+    await checkScanHost()
+    if (scanHostWarning && !scanConfirmArmed) {
+      scanConfirmArmed = true
+      scanState.message = '已提示 pages.dev 域名风险。确定要试的话，再点一次「仍要试一次」。'
+      renderScanUi()
+      return
+    }
+    scanConfirmArmed = false
     // 先校对后端：已有扫描就接管等待，绝不再发一次撞互斥。
     if (typeof api.scanStatus === 'function') {
       try {
