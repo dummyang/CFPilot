@@ -144,6 +144,13 @@ const CSS = `
   word-break: break-all; margin-bottom: 14px; max-width: 100%; }
 .su-home .su-row { width: 100%; margin-top: auto; }
 .su-status { font-size: 13px; color: var(--text-secondary); line-height: 1.7; min-height: 44px; margin-bottom: 12px; }
+.su-progress { width: 100%; height: 8px; border-radius: 999px; background: var(--border);
+  overflow: hidden; margin: 2px 0 12px; }
+.su-progress[hidden] { display: none !important; }
+.su-progress i { display: block; height: 100%; width: 0; border-radius: 999px;
+  background: var(--primary); transition: width .4s ease; }
+.su-scan-actions { width: 100%; }
+.su-scan-actions .su-btn { flex: 1; }
 .su-back-pill { position: fixed; right: 18px; bottom: 18px; z-index: 901;
   background: var(--primary-fill); color: var(--primary-on-fill); border: none; border-radius: 999px;
   padding: 10px 18px; font-size: 13px; font-weight: 600; cursor: pointer;
@@ -158,6 +165,65 @@ interface HomeData {
   panelUrl: string
   panelPassword: string
   subscriptionUrl: string
+}
+
+
+export interface SimpleScanProgress {
+  pct: number
+  stage: string
+  detail: string
+}
+
+/**
+ * 把后端优选日志映射成简单模式进度。
+ *
+ * 注意：一键优选（/api/scan/quick）不写 scanStatus 的 pct/stage 快照
+ * （那是高级模式 /api/scan/run 的进度状态），所以简单层只能靠日志
+ * 阶段 + scanStatus.running 互斥标记判断。阶段二跑完后是真实隧道
+ * 校验（串行、逐个候选、无逐项日志），再之后是回填面板
+ * （取令牌 + 写面板，pages.dev 直连慢时要等几十秒）——这两段
+ * 日志稀疏，百分比停住不等于死锁，界面要如实说明。
+ */
+export function parseSimpleScanLog(message: string): SimpleScanProgress | null {
+  const msg = String(message || '')
+  const m = /（(\d+)\/(\d+)）/.exec(msg)
+  const local = m && Number(m[2]) > 0 ? Math.max(0, Math.min(1, Number(m[1]) / Number(m[2]))) : null
+  const at = (base: number, span: number, stage: string): SimpleScanProgress => ({
+    pct: Math.round(base + (local ?? 0.05) * span),
+    stage,
+    detail: m ? `${stage} ${m[1]}/${m[2]}` : stage,
+  })
+  if (msg.includes('优选 IP 成功')) return { pct: 100, stage: '优选完成', detail: '优选完成' }
+  if (msg.includes('扫描完成') && msg.includes('可用节点'))
+    return { pct: 86, stage: '回填面板', detail: '扫描完成，正在回填面板' }
+  if (msg.includes('面板登录经代理'))
+    return { pct: 90, stage: '回填面板', detail: '正在经代理回填面板' }
+  if (msg.includes('真实隧道校验完成'))
+    return { pct: 80, stage: '回填准备', detail: '真实隧道校验完成，准备回填' }
+  if (msg.includes('跳过测速')) return { pct: 82, stage: '回填准备', detail: '跳过测速，准备回填' }
+  if (msg.includes('阶段二') || msg.includes('101 校验') || msg.includes('PING/PONG')) {
+    if (m && Number(m[1]) >= Number(m[2]) && Number(m[2]) > 0)
+      return { pct: 65, stage: '真实隧道校验', detail: '协议验证完成，正在做真实隧道校验' }
+    return at(40, 25, '协议验证')
+  }
+  if (msg.includes('阶段一之二') || msg.includes('TLS 握手筛选')) return at(20, 20, 'TLS 筛选')
+  if (msg.includes('阶段一') || msg.includes('TCP 握手')) return at(3, 17, '连通性测试')
+  if (
+    msg.includes('一键优选开始') ||
+    msg.includes('正在读取部署清单') ||
+    msg.includes('已生成') && msg.includes('候选')
+  )
+    return { pct: 3, stage: '准备', detail: '正在准备候选入口' }
+  return null
+}
+
+export function isAlreadyRunningScanError(error: string): boolean {
+  return String(error || '').includes('已有扫描正在进行')
+}
+
+/** 进度长时间不变判定（毫秒）：隧道校验/回填日志稀疏，90 秒无新进度才提醒。 */
+export function isScanProgressStale(lastProgressAt: number, now: number, staleMs = 90_000): boolean {
+  return lastProgressAt > 0 && now - lastProgressAt >= staleMs
 }
 
 export function initSimpleUi(switchPage: (name: string) => void): void {
@@ -184,6 +250,28 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
   let accountName = ''
   let home: HomeData | null = null
   let deployPassword = ''
+
+  /* 简单优选状态必须活在闭包里、不能绑 DOM：切高级模式再切回来会
+   * 重渲染主页，旧实现里按钮/状态节点被换掉，进行中的优选就“消失”了，
+   * 新按钮还能再点一次撞上后端互斥（2026-12-17 Mac mini 真机）。 */
+  type ScanPhase = 'idle' | 'running' | 'stopping' | 'done' | 'failed' | 'stopped'
+  const scanState = {
+    phase: 'idle' as ScanPhase,
+    pct: 0,
+    stage: '',
+    detail: '',
+    message: '',
+    startedAt: 0,
+    lastProgressAt: 0,
+    adopted: false,
+    stopRequested: false,
+    stopRequestedAt: 0,
+  }
+  let scanRunId = 0
+  let scanOwnPending = false
+  let scanPollTimer: number | undefined
+  let scanNotRunningPolls = 0
+  let scanLogSubscribed = false
 
   const api = window.cfpilot
 
@@ -795,9 +883,12 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
             <p class="su-p">从你当前的网络出发，测一遍 Cloudflare 入口，
             自动换上最快的。不优选也能用默认节点。</p>
             <div class="su-status" id="suScanStatus">建议在换了网络环境（回家 / 到公司）后跑一次。</div>
-            <div class="su-row">
+            <div class="su-progress" id="suScanProgress" hidden><i id="suScanBar"></i></div>
+            <div class="su-row su-scan-actions">
               <button type="button" class="su-btn" id="suScanBtn">开始优选</button>
+              <button type="button" class="su-btn ghost" id="suScanStop" hidden>停止优选</button>
             </div>
+            <button type="button" class="su-link" id="suScanLogs" hidden>去高级模式看日志 →</button>
             <p class="su-hint">优选时请先关掉代理软件，测的才是你本地到入口的真实质量。</p>
           </div>
         </div>
@@ -816,36 +907,268 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
       ;(e.target as HTMLButtonElement).textContent = ok ? '已复制 ✓' : '复制失败'
     })
     root.querySelector('#suScanBtn')?.addEventListener('click', () => void runQuickScan())
+    root.querySelector('#suScanStop')?.addEventListener('click', () => void stopQuickScan())
+    root.querySelector('#suScanLogs')?.addEventListener('click', () => enterAdvanced('logs'))
+    renderScanUi()
+    void syncScanStatusOnce()
+  }
+
+  function scanElapsedText(): string {
+    if (!scanState.startedAt) return ''
+    const sec = Math.max(0, Math.floor((Date.now() - scanState.startedAt) / 1000))
+    return sec < 60 ? `${sec} 秒` : `${Math.floor(sec / 60)} 分 ${sec % 60} 秒`
+  }
+
+  function renderScanUi(): void {
+    const btn = root.querySelector<HTMLButtonElement>('#suScanBtn')
+    const stopBtn = root.querySelector<HTMLButtonElement>('#suScanStop')
+    const status = root.querySelector<HTMLElement>('#suScanStatus')
+    const wrap = root.querySelector<HTMLElement>('#suScanProgress')
+    const bar = root.querySelector<HTMLElement>('#suScanBar')
+    const logsBtn = root.querySelector<HTMLButtonElement>('#suScanLogs')
+    if (!btn || !status) return
+    const running = scanState.phase === 'running' || scanState.phase === 'stopping'
+    const stale = running && isScanProgressStale(scanState.lastProgressAt, Date.now())
+    const stopSlow =
+      scanState.phase === 'stopping' &&
+      scanState.stopRequestedAt > 0 &&
+      Date.now() - scanState.stopRequestedAt >= 60_000
+    if (running) {
+      const head =
+        scanState.phase === 'stopping'
+          ? '正在停止优选…'
+          : scanState.adopted
+            ? '已有优选正在进行，正在等它结束…'
+            : '正在优选…'
+      const parts = [
+        `${head}已用 ${scanElapsedText()}。`,
+        scanState.detail ? `${scanState.detail}（${scanState.pct}%）。` : '',
+        scanState.message,
+        stale
+          ? '已有一段时间没有新进度：真实隧道校验和回填面板这两段日志较少，pages.dev 直连慢时可能要等几分钟；默认节点仍可正常使用。'
+          : '',
+        stopSlow ? '停止请求发出已久但后端仍在运行，可去高级模式看日志确认卡在哪一步。' : '',
+      ].filter(Boolean)
+      status.innerHTML = `<span class="su-spin"></span>${esc(parts.join(''))}`
+    } else if (scanState.message) {
+      status.textContent = scanState.message
+    }
+    if (wrap && bar) {
+      wrap.hidden = !running && scanState.phase !== 'done'
+      bar.style.width = `${Math.max(0, Math.min(100, scanState.pct))}%`
+    }
+    btn.disabled = running
+    btn.textContent = running
+      ? '优选进行中…'
+      : scanState.phase === 'idle'
+        ? '开始优选'
+        : '再优选一次'
+    if (stopBtn) {
+      stopBtn.hidden = !running
+      stopBtn.disabled = scanState.phase === 'stopping'
+      stopBtn.textContent = scanState.phase === 'stopping' ? '正在停止…' : '停止优选'
+    }
+    if (logsBtn) logsBtn.hidden = !(stale || stopSlow)
+  }
+
+  function ensureScanLogSubscription(): void {
+    if (scanLogSubscribed || typeof api.onLog !== 'function') return
+    scanLogSubscribed = true
+    api.onLog((entry) => {
+      if (scanState.phase !== 'running' && scanState.phase !== 'stopping') return
+      const progress = parseSimpleScanLog(entry.message)
+      if (!progress) return
+      if (progress.pct > scanState.pct || progress.detail !== scanState.detail) {
+        scanState.pct = Math.max(scanState.pct, progress.pct)
+        scanState.stage = progress.stage
+        scanState.detail = progress.detail
+        scanState.lastProgressAt = Date.now()
+        renderScanUi()
+      }
+    })
+  }
+
+  function finishScan(phase: ScanPhase, message: string, pct?: number): void {
+    scanState.phase = phase
+    scanState.message = message
+    if (pct !== undefined) scanState.pct = pct
+    scanState.adopted = false
+    scanState.stopRequested = false
+    scanNotRunningPolls = 0
+    if (scanPollTimer !== undefined) {
+      window.clearInterval(scanPollTimer)
+      scanPollTimer = undefined
+    }
+    renderScanUi()
+  }
+
+  function finishAdoptedScan(): void {
+    if (scanState.stopRequested) {
+      finishScan('stopped', '已停止本次优选，结果未保存。默认节点仍可正常使用。')
+    } else if (scanState.pct >= 100) {
+      finishScan('done', '优选完成，已换上最快入口，订阅自动生效。', 100)
+    } else {
+      finishScan(
+        'done',
+        '优选已结束。这轮是之前启动的，结果以面板和高级模式日志为准；默认节点仍可正常使用。'
+      )
+    }
+  }
+
+  function ensureScanPolling(): void {
+    if (scanPollTimer !== undefined) return
+    scanPollTimer = window.setInterval(() => void pollScanStatus(), 1000)
+  }
+
+  async function pollScanStatus(): Promise<void> {
+    if (scanState.phase !== 'running' && scanState.phase !== 'stopping') return
+    renderScanUi()
+    if (typeof api.scanStatus !== 'function') return
+    let running: boolean
+    try {
+      const st = await api.scanStatus()
+      running = Boolean(st?.running)
+    } catch {
+      return
+    }
+    if (running) {
+      scanNotRunningPolls = 0
+      return
+    }
+    scanNotRunningPolls += 1
+    // 自己发起的请求还没返回时，后端先结束是正常的，等请求结果定性；
+    // 但请求若长时间不返回而后端已结束，不能无限装进行中。
+    if (scanOwnPending && scanNotRunningPolls < 5) return
+    if (scanNotRunningPolls >= 2) {
+      scanRunId += 1 // 迟到的 quickScan 结果作废
+      scanOwnPending = false
+      finishAdoptedScan()
+    }
+  }
+
+  /** 主页渲染后与后端校对：已有扫描（托盘/定时/上次点击）在跑就接管显示。 */
+  async function syncScanStatusOnce(): Promise<void> {
+    if (scanState.phase === 'running' || scanState.phase === 'stopping') {
+      ensureScanLogSubscription()
+      ensureScanPolling()
+      renderScanUi()
+      return
+    }
+    if (typeof api.scanStatus !== 'function') return
+    try {
+      const st = await api.scanStatus()
+      if (!st?.running) return
+      scanState.phase = 'running'
+      scanState.adopted = true
+      scanState.stopRequested = false
+      scanState.startedAt = Date.now()
+      scanState.lastProgressAt = Date.now()
+      scanState.pct = Math.max(scanState.pct, 3)
+      scanState.detail = '已有优选正在进行'
+      scanState.message = ''
+      ensureScanLogSubscription()
+      ensureScanPolling()
+      renderScanUi()
+    } catch {
+      /* 状态接口不可用时不阻断主页 */
+    }
+  }
+
+  async function stopQuickScan(): Promise<void> {
+    if (scanState.phase !== 'running') return
+    scanState.phase = 'stopping'
+    scanState.stopRequested = true
+    scanState.stopRequestedAt = Date.now()
+    scanState.message = '已发出停止请求，正在等后端收尾。'
+    renderScanUi()
+    try {
+      await api.cancelScan()
+    } catch (err) {
+      scanState.phase = 'running'
+      scanState.stopRequested = false
+      scanState.message = `停止请求失败：${err instanceof Error ? err.message : String(err)}。`
+      renderScanUi()
+    }
   }
 
   async function runQuickScan(): Promise<void> {
-    const btn = root.querySelector<HTMLButtonElement>('#suScanBtn')
-    const status = root.querySelector<HTMLElement>('#suScanStatus')
-    if (!btn || !status) return
-    btn.disabled = true
-    const started = Date.now()
-    const tick = () => {
-      const sec = Math.floor((Date.now() - started) / 1000)
-      status.innerHTML = `<span class="su-spin"></span>正在测速优选…已用 ${sec} 秒，通常需要几分钟。`
-    }
-    tick()
-    const timer = window.setInterval(tick, 1000)
-    try {
-      const r = await api.quickScan()
-      window.clearInterval(timer)
-      if (r.ok) {
-        status.textContent =
-          r.message || `优选完成，已换上 ${r.count ?? ''} 个最快入口，订阅自动生效。`
-      } else {
-        status.textContent = `优选没成功：${r.error || '未知原因'}。默认节点仍可正常使用，可稍后再试。`
+    if (scanState.phase === 'running' || scanState.phase === 'stopping') return
+    // 先校对后端：已有扫描就接管等待，绝不再发一次撞互斥。
+    if (typeof api.scanStatus === 'function') {
+      try {
+        const st = await api.scanStatus()
+        if (st?.running) {
+          await syncScanStatusOnce()
+          return
+        }
+      } catch {
+        /* 校对失败继续走正常发起，错误会由 quickScan 本身暴露 */
       }
-    } catch (err) {
-      window.clearInterval(timer)
-      status.textContent = `优选没成功：${err instanceof Error ? err.message : String(err)}。默认节点仍可正常使用。`
-    } finally {
-      btn.disabled = false
-      btn.textContent = '再优选一次'
     }
+    const runId = ++scanRunId
+    scanState.phase = 'running'
+    scanState.adopted = false
+    scanState.stopRequested = false
+    scanState.pct = 2
+    scanState.stage = '准备'
+    scanState.detail = '正在准备候选入口'
+    scanState.message = ''
+    scanState.startedAt = Date.now()
+    scanState.lastProgressAt = Date.now()
+    scanNotRunningPolls = 0
+    ensureScanLogSubscription()
+    ensureScanPolling()
+    renderScanUi()
+
+    scanOwnPending = true
+    let result: QuickScanResult
+    try {
+      result = await api.quickScan()
+    } catch (err) {
+      result = { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+    if (runId !== scanRunId) return
+    scanOwnPending = false
+
+    const error = result.error || ''
+    if (!result.ok && isAlreadyRunningScanError(error)) {
+      // 请求与后端状态竞态：这不是失败，接管等待那一轮结束。
+      scanState.phase = 'running'
+      scanState.adopted = true
+      scanState.message = '这轮优选已在后台运行，等它结束即可，不用重复点。'
+      ensureScanPolling()
+      renderScanUi()
+      return
+    }
+    if (scanState.stopRequested) {
+      finishScan('stopped', '已停止本次优选，结果未保存。默认节点仍可正常使用。')
+      return
+    }
+    if (result.ok) {
+      finishScan(
+        'done',
+        result.message || `优选完成，已换上 ${result.count ?? ''} 个最快入口，订阅自动生效。`,
+        100
+      )
+      return
+    }
+    // 请求先返回/报错但后端还在跑（连接中断等）：不误报结束，继续轮询。
+    if (typeof api.scanStatus === 'function') {
+      try {
+        const st = await api.scanStatus()
+        if (st?.running) {
+          scanState.phase = 'running'
+          scanState.adopted = true
+          scanState.message = '请求连接已返回，但后台优选仍在运行，正在等它结束。'
+          ensureScanPolling()
+          renderScanUi()
+          return
+        }
+      } catch {
+        /* 校对失败按原错误收尾 */
+      }
+    }
+    finishScan('failed', `优选没成功：${error || '未知原因'}。默认节点仍可正常使用，可稍后再试。`)
   }
 
   /* ---------------- 启动判定 ---------------- */
