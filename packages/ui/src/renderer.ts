@@ -16,6 +16,7 @@ import { edgeInstanceLabel, isProductionHostname, isUsableNodeHostSource, pickEd
 import { createMeshInviteDefaults } from './mesh-invite-defaults'
 import { meshInviteFormValues, meshProfileFormValues } from './mesh-form'
 import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from './meshRelayDeploy'
+import { initSimpleUi } from './simple-ui'
 
 (function () {
   'use strict'
@@ -9804,6 +9805,9 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
   }
 
   document.addEventListener('DOMContentLoaded', async () => {
+    // 简单模式入口层：向导 / 双功能主页 overlay，高级模式即隐藏它。
+    // 先于其它初始化启动，避免老界面闪现；托盘 ?page= 跳转时它会自行让路。
+    initSimpleUi(switchPage)
     bindSourcesPage()
     // 内核版本下拉框：**按需**拉取（不联网也能部署，只是只有「最新」一项）。
     const kernelSelEl = document.getElementById('deployKernelVersion') as HTMLSelectElement | null

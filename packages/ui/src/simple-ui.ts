@@ -1,0 +1,749 @@
+/**
+ * 简单模式（Mac 傻瓜界面）：引导向导 + 双功能主页。
+ *
+ * 设计原则（Mars 2026-12-17 拍板）：
+ *   - 只改界面层，全部复用 window.cfpilot 现有桥接，不动后端语义。
+ *   - 不在 App 内收集 Cloudflare 密码：跳官方页面登录，
+ *     用官方令牌模板链接预填权限，用户复制令牌粘回来。
+ *   - 默认无域名（Pages 形态）；复杂界面完整保留为「高级模式」。
+ *   - 部署后只有两个功能：我的订阅（二维码/链接/面板）+ 优选加速。
+ *
+ * 本模块自带 DOM 与样式（注入 overlay），不改 index.html 结构；
+ * 高级模式就是隐藏 overlay，旧界面原样可用，并留一个返回按钮。
+ */
+import { qrSvg } from './qr'
+
+/** 无域名 Pages 形态所需令牌权限（README 口径，key 经 Cloudflare 官方
+ *  令牌模板文档核实：account_settings / workers_kv_storage / page） */
+const TOKEN_PERMISSIONS = [
+  { key: 'account_settings', type: 'read' },
+  { key: 'workers_kv_storage', type: 'edit' },
+  { key: 'page', type: 'edit' },
+]
+
+function tokenTemplateUrl(): string {
+  const perms = encodeURIComponent(JSON.stringify(TOKEN_PERMISSIONS))
+  return (
+    'https://dash.cloudflare.com/profile/api-tokens' +
+    `?permissionGroupKeys=${perms}&accountId=*&zoneId=all&name=CFPilot`
+  )
+}
+
+function esc(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+function generatePassword(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'
+  const buf = new Uint32Array(16)
+  crypto.getRandomValues(buf)
+  return Array.from(buf, (n) => alphabet[n % alphabet.length]).join('')
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    let ok = false
+    try {
+      ok = document.execCommand('copy')
+    } catch {
+      ok = false
+    }
+    ta.remove()
+    return ok
+  }
+}
+
+const CSS = `
+#simpleUi { position: fixed; inset: 0; z-index: 900; background: var(--bg-base);
+  color: var(--text-main); font-family: var(--font-sans); overflow-y: auto; }
+#simpleUi[hidden] { display: none !important; }
+.su-wrap { max-width: 880px; margin: 0 auto; padding: 28px 24px 48px; }
+.su-top { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+.su-brand { font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
+.su-brand small { display: block; font-size: 12px; font-weight: 400; color: var(--text-secondary); margin-top: 2px; }
+.su-spacer { flex: 1; }
+.su-gear { position: relative; }
+.su-gear > button { background: var(--bg-btn); color: var(--text-main); border: 1px solid var(--border);
+  border-radius: 8px; padding: 7px 14px; font-size: 13px; cursor: pointer; font-family: inherit; }
+.su-gear > button:hover { background: var(--bg-btn-hover); }
+.su-menu { position: absolute; right: 0; top: calc(100% + 6px); min-width: 190px; z-index: 5;
+  background: var(--bg-elevated); border: 1px solid var(--border); border-radius: 10px;
+  box-shadow: var(--shadow-lg); padding: 6px; }
+.su-menu[hidden] { display: none !important; }
+.su-menu button { display: block; width: 100%; text-align: left; background: none; border: none;
+  color: var(--text-main); padding: 9px 12px; border-radius: 6px; font-size: 13px; cursor: pointer; font-family: inherit; }
+.su-menu button:hover { background: var(--bg-hover); }
+.su-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px;
+  padding: 28px; box-shadow: var(--shadow-sm); }
+.su-wizard { max-width: 560px; margin: 36px auto 0; }
+.su-steps { display: flex; gap: 6px; margin-bottom: 22px; }
+.su-steps i { flex: 1; height: 4px; border-radius: 2px; background: var(--border); }
+.su-steps i.on { background: var(--primary); }
+.su-h { font-size: 22px; font-weight: 700; letter-spacing: -0.01em; margin-bottom: 10px; }
+.su-p { font-size: 14px; line-height: 1.65; color: var(--text-secondary); margin-bottom: 14px; }
+.su-p b { color: var(--text-main); }
+.su-ol { margin: 0 0 18px 20px; font-size: 14px; line-height: 1.9; color: var(--text-secondary); }
+.su-ol b { color: var(--text-main); }
+.su-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  background: var(--primary-fill); color: var(--primary-on-fill); border: none; border-radius: 10px;
+  padding: 13px 26px; font-size: 15px; font-weight: 600; cursor: pointer; font-family: inherit; }
+.su-btn:hover { background: var(--primary-fill-hover); }
+.su-btn:disabled { opacity: .45; cursor: default; }
+.su-btn.block { display: flex; width: 100%; }
+.su-btn.ghost { background: var(--bg-btn); color: var(--text-main); border: 1px solid var(--border); font-weight: 500; }
+.su-btn.ghost:hover { background: var(--bg-btn-hover); }
+.su-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.su-row .su-btn { flex: 1; }
+.su-link { background: none; border: none; color: var(--primary-text); font-size: 13px;
+  cursor: pointer; font-family: inherit; padding: 6px 2px; }
+.su-link:hover { text-decoration: underline; }
+.su-escape { text-align: center; margin-top: 18px; }
+.su-input { width: 100%; background: var(--bg-input); color: var(--text-main);
+  border: 1px solid var(--border); border-radius: 10px; padding: 13px 14px;
+  font-size: 15px; font-family: var(--font-mono); margin-bottom: 12px; }
+.su-input:focus { outline: 2px solid var(--primary); outline-offset: 0; border-color: transparent; }
+.su-label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 8px; }
+.su-hint { font-size: 12px; color: var(--text-muted); line-height: 1.6; margin-top: 8px; }
+.su-err { background: var(--err-bg); color: var(--err); border-radius: 10px;
+  padding: 12px 14px; font-size: 13px; line-height: 1.6; margin-bottom: 14px; }
+.su-ok { background: var(--ok-bg); color: var(--ok); border-radius: 10px;
+  padding: 12px 14px; font-size: 13px; line-height: 1.6; margin-bottom: 14px; }
+.su-account { display: flex; width: 100%; text-align: left; background: var(--bg-elevated);
+  border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 10px;
+  color: var(--text-main); font-size: 15px; cursor: pointer; font-family: inherit; }
+.su-account:hover { border-color: var(--primary); }
+.su-checklist { list-style: none; margin: 6px 0 18px; font-size: 15px; line-height: 2.2; color: var(--text-muted); }
+.su-checklist li.done { color: var(--text-main); }
+.su-checklist li.doing { color: var(--primary-text); font-weight: 600; }
+.su-spin { display: inline-block; width: 14px; height: 14px; border-radius: 50%;
+  border: 2px solid var(--border); border-top-color: var(--primary);
+  animation: su-rot .8s linear infinite; vertical-align: -2px; margin-right: 8px; }
+@keyframes su-rot { to { transform: rotate(360deg); } }
+.su-home { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 24px; }
+@media (max-width: 720px) { .su-home { grid-template-columns: 1fr; } }
+.su-home .su-card { display: flex; flex-direction: column; align-items: center; text-align: center; }
+.su-home h2 { font-size: 18px; font-weight: 700; margin-bottom: 8px; }
+.su-qr { background: #fff; border-radius: 12px; padding: 10px; line-height: 0; margin: 8px 0 14px; }
+.su-sub-link { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted);
+  word-break: break-all; margin-bottom: 14px; max-width: 100%; }
+.su-home .su-row { width: 100%; margin-top: auto; }
+.su-status { font-size: 13px; color: var(--text-secondary); line-height: 1.7; min-height: 44px; margin-bottom: 12px; }
+.su-panel-frame { width: 100%; height: calc(100vh - 190px); min-height: 420px;
+  border: 1px solid var(--border); border-radius: 12px; background: #fff; }
+.su-back-pill { position: fixed; right: 18px; bottom: 18px; z-index: 901;
+  background: var(--primary-fill); color: var(--primary-on-fill); border: none; border-radius: 999px;
+  padding: 10px 18px; font-size: 13px; font-weight: 600; cursor: pointer;
+  box-shadow: var(--shadow-lg); font-family: inherit; }
+.su-back-pill[hidden] { display: none !important; }
+.su-loading { text-align: center; padding: 120px 0; color: var(--text-secondary); font-size: 15px; }
+details.su-optional { margin: 4px 0 14px; }
+details.su-optional summary { font-size: 13px; color: var(--primary-text); cursor: pointer; padding: 4px 0; }
+`
+
+interface HomeData {
+  panelUrl: string
+  panelPassword: string
+  subscriptionUrl: string
+}
+
+export function initSimpleUi(switchPage: (name: string) => void): void {
+  // 托盘菜单带 ?page= 跳转时尊重原意，直接进高级模式对应页
+  const pageParam = new URLSearchParams(location.search).get('page')
+  if (pageParam) return
+  if (!window.cfpilot) return
+
+  const style = document.createElement('style')
+  style.textContent = CSS
+  document.head.appendChild(style)
+
+  const root = document.createElement('div')
+  root.id = 'simpleUi'
+  document.body.appendChild(root)
+
+  const backPill = document.createElement('button')
+  backPill.className = 'su-back-pill'
+  backPill.textContent = '← 返回简单模式'
+  backPill.hidden = true
+  document.body.appendChild(backPill)
+
+  let accountId = ''
+  let accountName = ''
+  let home: HomeData | null = null
+  let deployPassword = ''
+
+  const api = window.cfpilot
+
+  function headerHtml(): string {
+    return `
+    <div class="su-top">
+      <div class="su-brand">CFPilot<small>简单模式 · 部署在你自己的 Cloudflare 账户</small></div>
+      <div class="su-spacer"></div>
+      <div class="su-gear">
+        <button type="button" id="suGearBtn" aria-haspopup="true">⚙ 设置</button>
+        <div class="su-menu" id="suMenu" hidden>
+          <button type="button" id="suMenuAdvanced">高级模式</button>
+          <button type="button" id="suMenuRedeploy">重新部署</button>
+          <button type="button" id="suMenuAbout">关于</button>
+        </div>
+      </div>
+    </div>`
+  }
+
+  function bindHeader(): void {
+    const menu = root.querySelector<HTMLElement>('#suMenu')
+    root.querySelector('#suGearBtn')?.addEventListener('click', () => {
+      if (menu) menu.hidden = !menu.hidden
+    })
+    root.querySelector('#suMenuAdvanced')?.addEventListener('click', () => enterAdvanced())
+    root.querySelector('#suMenuRedeploy')?.addEventListener('click', () => void redeploy())
+    root.querySelector('#suMenuAbout')?.addEventListener('click', () => enterAdvanced('about'))
+  }
+
+  function enterAdvanced(page?: string): void {
+    root.hidden = true
+    backPill.hidden = false
+    if (page) switchPage(page)
+  }
+
+  backPill.addEventListener('click', () => {
+    backPill.hidden = true
+    root.hidden = false
+    void refreshHome()
+  })
+
+  function stepsHtml(current: number): string {
+    return `<div class="su-steps">${[1, 2, 3, 4]
+      .map((i) => `<i class="${i <= current ? 'on' : ''}"></i>`)
+      .join('')}</div>`
+  }
+
+  function wizardShell(step: number, inner: string): void {
+    root.innerHTML = `
+      <div class="su-wrap">${headerHtml()}
+        <div class="su-card su-wizard">${stepsHtml(step)}${inner}</div>
+        <div class="su-escape"><button type="button" class="su-link" id="suEscape">我是老用户，进入高级模式 →</button></div>
+      </div>`
+    bindHeader()
+    root.querySelector('#suEscape')?.addEventListener('click', () => enterAdvanced())
+  }
+
+  /* ---------------- 向导第 1 步：欢迎 ---------------- */
+
+  function showWelcome(): void {
+    wizardShell(
+      1,
+      `
+      <div class="su-h">先准备一个 Cloudflare 账号</div>
+      <p class="su-p">你的节点会部署在<b>你自己的免费 Cloudflare 账户</b>里，不经过任何人的服务器。
+      所以第一步，是让 Cloudflare 知道「这是你本人在操作」。</p>
+      <p class="su-p">点下面按钮会打开 <b>Cloudflare 官方页面</b>：在那里登录（没有账号就免费注册），
+      然后创建一个专用令牌。<b>本 App 不收集你的 Cloudflare 密码</b>，密码只输入给 Cloudflare 官方。</p>
+      <ol class="su-ol">
+        <li>在官方页面<b>登录</b>（或注册）</li>
+        <li>权限已经替你填好，点「<b>继续</b>」→「<b>创建令牌</b>」</li>
+        <li><b>复制</b>生成的令牌，回到这里粘贴</li>
+      </ol>
+      <button type="button" class="su-btn block" id="suOpenCf">去 Cloudflare 创建令牌</button>
+      <div style="height:10px"></div>
+      <button type="button" class="su-btn ghost block" id="suHaveToken">我已经有令牌了，下一步</button>`
+    )
+    root.querySelector('#suOpenCf')?.addEventListener('click', () => {
+      void api.openExternal(tokenTemplateUrl())
+      showTokenStep()
+    })
+    root.querySelector('#suHaveToken')?.addEventListener('click', () => showTokenStep())
+  }
+
+  /* ---------------- 向导第 2 步：粘贴令牌 ---------------- */
+
+  function showTokenStep(error = ''): void {
+    wizardShell(
+      2,
+      `
+      <div class="su-h">粘贴刚才复制的令牌</div>
+      <p class="su-p">令牌只保存在这台电脑上，用来把节点部署到你的账户。</p>
+      ${error ? `<div class="su-err">${esc(error)}</div>` : ''}
+      <input class="su-input" id="suToken" type="password" autocomplete="off"
+        placeholder="在这里粘贴令牌" />
+      <div class="su-row">
+        <button type="button" class="su-btn ghost" id="suPaste">从剪贴板粘贴</button>
+        <button type="button" class="su-btn" id="suTokenNext">下一步</button>
+      </div>
+      <div class="su-escape"><button type="button" class="su-link" id="suBack1">← 上一步</button></div>`
+    )
+    const input = root.querySelector<HTMLInputElement>('#suToken')!
+    input.focus()
+    root.querySelector('#suBack1')?.addEventListener('click', () => showWelcome())
+    root.querySelector('#suPaste')?.addEventListener('click', async () => {
+      try {
+        input.value = (await navigator.clipboard.readText()).trim()
+      } catch {
+        input.focus()
+      }
+    })
+    const next = root.querySelector<HTMLButtonElement>('#suTokenNext')!
+    const submit = async () => {
+      const token = input.value.trim()
+      if (token.length < 20) {
+        showTokenStep('这看起来不像完整的令牌，请确认复制完整后再粘贴。')
+        return
+      }
+      next.disabled = true
+      next.innerHTML = '<span class="su-spin"></span>正在验证令牌…'
+      try {
+        await saveToken(token)
+        const detected = await api.detectAccount()
+        const accounts = detected.accounts ?? []
+        if (accounts.length > 1) {
+          showAccountPicker(accounts)
+          return
+        }
+        accountId = detected.accountId || accounts[0]?.id || ''
+        accountName = detected.accountName || accounts[0]?.name || ''
+        if (!accountId) {
+          showTokenStep('令牌有效，但没读到账号。请确认创建令牌时权限没有被改动，或重新创建一个。')
+          return
+        }
+        await rememberAccount()
+        await afterAccountReady()
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        showTokenStep(`令牌验证失败：${msg}。请确认复制的是刚创建的令牌，或回到上一步重新创建。`)
+      }
+    }
+    next.addEventListener('click', () => void submit())
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') void submit()
+    })
+  }
+
+  async function saveToken(token: string): Promise<void> {
+    const profiles = await api.listProfiles()
+    const active = profiles.find((p) => p.active)
+    if (active) {
+      const saved = await api.saveCredentials({ cfToken: token })
+      if (saved && saved.saved === false) throw new Error('令牌保存失败')
+    } else {
+      const created = await api.createProfile('', { cfToken: token })
+      if (!created.hasToken) {
+        const saved = await api.updateProfile(created.id, { cfToken: token })
+        if (!saved.ok) throw new Error(saved.error ?? '令牌保存失败')
+      }
+    }
+  }
+
+  async function rememberAccount(): Promise<void> {
+    try {
+      const profiles = await api.listProfiles()
+      const active = profiles.find((p) => p.active)
+      if (active) await api.updateProfile(active.id, { accountId, accountName })
+    } catch {
+      /* 写回账号名失败不阻断向导 */
+    }
+  }
+
+  function showAccountPicker(accounts: Array<{ id: string; name: string }>): void {
+    wizardShell(
+      2,
+      `
+      <div class="su-h">选择要部署的账号</div>
+      <p class="su-p">这个令牌下有多个 Cloudflare 账号，选一个用来部署（一般选你自己的那个）。</p>
+      ${accounts
+        .map(
+          (a, i) =>
+            `<button type="button" class="su-account" data-idx="${i}">${esc(a.name || a.id)}</button>`
+        )
+        .join('')}`
+    )
+    root.querySelectorAll<HTMLButtonElement>('.su-account').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const picked = accounts[Number(btn.dataset.idx)]!
+        accountId = picked.id
+        accountName = picked.name
+        await rememberAccount()
+        await afterAccountReady()
+      })
+    })
+  }
+
+  /** 账号就绪后：已有实例直接进主页，否则继续向导设置 */
+  async function afterAccountReady(): Promise<void> {
+    try {
+      const { options } = await api.listKvOptions(accountId)
+      const instances = options.filter((o) => o.ownership === 'instance')
+      if (instances.length === 1) {
+        await api.saveCredentials({ kvNamespaceId: instances[0]!.id })
+        if (await loadHome()) {
+          showHome('检测到你已经部署过，直接进入。')
+          return
+        }
+      } else if (instances.length > 1) {
+        // 多实例不替用户猜，交给高级模式选择
+        wizardShell(
+          2,
+          `
+          <div class="su-h">检测到多个已部署实例</div>
+          <p class="su-p">这个账号下有 ${instances.length} 套 CFPilot，简单模式不替你选，
+          请到高级模式的「凭据」页选定要用的那一套。</p>
+          <button type="button" class="su-btn block" id="suGoAdvanced">进入高级模式选择</button>`
+        )
+        root
+          .querySelector('#suGoAdvanced')
+          ?.addEventListener('click', () => enterAdvanced('cred'))
+        return
+      }
+    } catch {
+      /* 查不到实例就按首次部署继续 */
+    }
+    showSettingsStep()
+  }
+
+  /* ---------------- 向导第 3 步：设置 ---------------- */
+
+  function showSettingsStep(): void {
+    if (!deployPassword) deployPassword = generatePassword()
+    wizardShell(
+      3,
+      `
+      <div class="su-h">设置面板密码</div>
+      <p class="su-p">部署完成后，你用这个密码登录管理面板。已经替你生成了一个强的，
+      <b>请保存好</b>（可以改成你记得住的）。</p>
+      <label class="su-label" for="suPanelPw">面板密码</label>
+      <input class="su-input" id="suPanelPw" type="text" autocomplete="off"
+        value="${esc(deployPassword)}" />
+      <div class="su-row" style="margin-bottom:14px">
+        <button type="button" class="su-btn ghost" id="suCopyPw">复制密码</button>
+        <button type="button" class="su-btn ghost" id="suRegenPw">换一个</button>
+      </div>
+      <details class="su-optional">
+        <summary>我有自己的域名（可选，不填也能用）</summary>
+        <p class="su-hint" style="margin-bottom:8px">域名需已托管在当前 Cloudflare 账号下。
+        不填则使用 Cloudflare 提供的免费地址，功能完全一样。</p>
+        <input class="su-input" id="suDomain" type="text" autocomplete="off"
+          placeholder="如 node.example.com" />
+      </details>
+      <div id="suSettingsErr"></div>
+      <button type="button" class="su-btn block" id="suDeployBtn">一键部署</button>
+      <p class="su-hint">部署在你的 Cloudflare 免费额度内，通常需要 1–3 分钟。</p>`
+    )
+    const pw = root.querySelector<HTMLInputElement>('#suPanelPw')!
+    root.querySelector('#suCopyPw')?.addEventListener('click', async (e) => {
+      const ok = await copyText(pw.value)
+      ;(e.target as HTMLButtonElement).textContent = ok ? '已复制 ✓' : '复制失败，请手动复制'
+    })
+    root.querySelector('#suRegenPw')?.addEventListener('click', () => {
+      deployPassword = generatePassword()
+      pw.value = deployPassword
+    })
+    root.querySelector('#suDeployBtn')?.addEventListener('click', () => {
+      deployPassword = pw.value.trim()
+      const domain =
+        root.querySelector<HTMLInputElement>('#suDomain')?.value.trim().toLowerCase() ?? ''
+      const errBox = root.querySelector<HTMLElement>('#suSettingsErr')!
+      if (deployPassword.length < 8) {
+        errBox.innerHTML = '<div class="su-err">面板密码至少 8 位。</div>'
+        return
+      }
+      if (domain && !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(domain)) {
+        errBox.innerHTML = '<div class="su-err">域名格式不对，请检查（或清空域名直接部署）。</div>'
+        return
+      }
+      void runSimpleDeploy('fresh', domain)
+    })
+  }
+
+  /* ---------------- 向导第 4 步：部署 ---------------- */
+
+  const DEPLOY_STAGES = ['准备部署', '在你的账户创建云端项目', '上传节点程序', '生成订阅链接']
+
+  function showDeploying(): (stage: number) => void {
+    wizardShell(
+      4,
+      `
+      <div class="su-h">正在部署…</div>
+      <p class="su-p">通常需要 1–3 分钟，请不要关闭 App。</p>
+      <ul class="su-checklist">
+        ${DEPLOY_STAGES.map((s, i) => `<li data-stage="${i}">○ ${s}</li>`).join('')}
+      </ul>`
+    )
+    return (stage: number) => {
+      root.querySelectorAll<HTMLElement>('.su-checklist li').forEach((li, i) => {
+        li.className = i < stage ? 'done' : i === stage ? 'doing' : ''
+        li.textContent = `${i < stage ? '✓' : i === stage ? '◐' : '○'} ${DEPLOY_STAGES[i]}`
+      })
+    }
+  }
+
+  function showDeployFailed(message: string): void {
+    wizardShell(
+      4,
+      `
+      <div class="su-h">部署没成功</div>
+      <div class="su-err">${esc(message)}</div>
+      <p class="su-p">常见原因：令牌权限不足、域名不在当前账号下、网络中断。
+      重试通常就能解决；还不行就到高级模式看日志详情。</p>
+      <div class="su-row">
+        <button type="button" class="su-btn ghost" id="suFailAdvanced">查看详情（高级模式）</button>
+        <button type="button" class="su-btn" id="suFailRetry">重试部署</button>
+      </div>`
+    )
+    root.querySelector('#suFailAdvanced')?.addEventListener('click', () => enterAdvanced('logs'))
+    root.querySelector('#suFailRetry')?.addEventListener('click', () => showSettingsStep())
+  }
+
+  async function runSimpleDeploy(mode: 'fresh' | 'update', domain = ''): Promise<void> {
+    const setStage = showDeploying()
+    setStage(0)
+    const timer = window.setInterval(() => {
+      // 进度是估算展示：真实成败以部署状态事件为准
+      const doing = root.querySelectorAll('.su-checklist li.done').length
+      if (doing < DEPLOY_STAGES.length - 1) setStage(doing + 1)
+    }, 25000)
+
+    const result = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      let settled = false
+      const finish = (r: { ok: boolean; error?: string }) => {
+        if (settled) return
+        settled = true
+        off()
+        resolve(r)
+      }
+      const off = api.onDeployStatus((status) => {
+        if (status.purpose === 'panel-password') return
+        if (status.ok === true) finish({ ok: true })
+        else if (status.ok === false) finish({ ok: false, error: status.error })
+      })
+      window.setTimeout(() => finish({ ok: false, error: '部署超时，请到高级模式查看日志确认结果。' }), 10 * 60 * 1000)
+      api
+        .runDeploy({
+          mode,
+          force: false,
+          forceKv: false,
+          newCredentials: false,
+          controlProject: '',
+          dataProject: '',
+          panelPath: '',
+          wsPath: '',
+          dataPlaneMode: 'pages',
+          dataHost: domain,
+          panelPassword: mode === 'fresh' ? deployPassword : '',
+          kernelVersion: '',
+        })
+        .then((r) => {
+          if (r.started) return // 等状态事件
+          if (r.ok === false || r.error) finish({ ok: false, error: r.error })
+          else finish({ ok: true })
+        })
+        .catch((err: unknown) =>
+          finish({ ok: false, error: err instanceof Error ? err.message : String(err) })
+        )
+    })
+    window.clearInterval(timer)
+
+    if (!result.ok) {
+      showDeployFailed(result.error || '部署失败（无详细原因）。')
+      return
+    }
+    setStage(DEPLOY_STAGES.length)
+    // 部署清单落盘可能稍晚，轮询几次读面板地址
+    for (let i = 0; i < 6; i++) {
+      if (await loadHome()) break
+      await new Promise((r) => setTimeout(r, 2000))
+    }
+    if (home) {
+      showHome(
+        mode === 'fresh'
+          ? '部署成功！用手机客户端扫下面的二维码就能用了。面板密码请保存好。'
+          : '重新部署完成。'
+      )
+    } else {
+      showDeployFailed('部署已完成，但暂时读不到面板地址。稍等片刻重开 App，或到高级模式查看。')
+    }
+  }
+
+  async function redeploy(): Promise<void> {
+    if (!home) {
+      enterAdvanced('deploy')
+      return
+    }
+    await runSimpleDeploy('update')
+  }
+
+  /* ---------------- 简单主页 ---------------- */
+
+  async function loadHome(): Promise<boolean> {
+    try {
+      const r = await api.getDeployCredentials()
+      if (!r.ok) return false
+      const panelUrl = (r.panelCustomUrl || r.panelUrl || '').trim()
+      if (!panelUrl) return false
+      let subscriptionUrl = ''
+      if (r.uuid) {
+        try {
+          // 默认 legacy 订阅约定：<控制面源>/sub/<UUID>（见 worker-core routes/control.ts；
+          // 若用户在面板改成签名模式，此链接会失效，界面已给出面板兜底提示）
+          subscriptionUrl = `${new URL(panelUrl).origin}/sub/${r.uuid}`
+        } catch {
+          subscriptionUrl = ''
+        }
+      }
+      home = { panelUrl, panelPassword: r.panelPassword ?? '', subscriptionUrl }
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async function refreshHome(): Promise<void> {
+    if (await loadHome()) showHome()
+  }
+
+  function showHome(banner = ''): void {
+    if (!home) return
+    let qr = ''
+    if (home.subscriptionUrl) {
+      try {
+        qr = qrSvg(home.subscriptionUrl, 200)
+      } catch {
+        qr = ''
+      }
+    }
+    root.innerHTML = `
+      <div class="su-wrap">${headerHtml()}
+        ${banner ? `<div class="su-ok" style="margin-top:16px">${esc(banner)}</div>` : ''}
+        <div class="su-home">
+          <div class="su-card">
+            <h2>我的订阅</h2>
+            <p class="su-p">手机或电脑客户端扫码 / 粘贴链接即可导入。</p>
+            ${qr ? `<div class="su-qr">${qr}</div>` : ''}
+            ${
+              home.subscriptionUrl
+                ? `<div class="su-sub-link">${esc(home.subscriptionUrl)}</div>`
+                : '<p class="su-p">订阅链接请在面板里复制。</p>'
+            }
+            <div class="su-row">
+              <button type="button" class="su-btn" id="suCopySub" ${home.subscriptionUrl ? '' : 'disabled'}>复制订阅链接</button>
+              <button type="button" class="su-btn ghost" id="suOpenPanel">打开面板</button>
+            </div>
+            <p class="su-hint">若扫码后提示链接无效（可能在面板开启了签名订阅），请打开面板复制最新链接。</p>
+          </div>
+          <div class="su-card">
+            <h2>优选加速</h2>
+            <p class="su-p">从你当前的网络出发，测一遍 Cloudflare 入口，
+            自动换上最快的。不优选也能用默认节点。</p>
+            <div class="su-status" id="suScanStatus">建议在换了网络环境（回家 / 到公司）后跑一次。</div>
+            <div class="su-row">
+              <button type="button" class="su-btn" id="suScanBtn">开始优选</button>
+            </div>
+            <p class="su-hint">优选时请先关掉代理软件，测的才是你本地到入口的真实质量。</p>
+          </div>
+        </div>
+      </div>`
+    bindHeader()
+    root.querySelector('#suCopySub')?.addEventListener('click', async (e) => {
+      const ok = await copyText(home!.subscriptionUrl)
+      ;(e.target as HTMLButtonElement).textContent = ok ? '已复制 ✓' : '复制失败，请手动复制'
+    })
+    root.querySelector('#suOpenPanel')?.addEventListener('click', () => showPanel())
+    root.querySelector('#suScanBtn')?.addEventListener('click', () => void runQuickScan())
+  }
+
+  async function runQuickScan(): Promise<void> {
+    const btn = root.querySelector<HTMLButtonElement>('#suScanBtn')
+    const status = root.querySelector<HTMLElement>('#suScanStatus')
+    if (!btn || !status) return
+    btn.disabled = true
+    const started = Date.now()
+    const tick = () => {
+      const sec = Math.floor((Date.now() - started) / 1000)
+      status.innerHTML = `<span class="su-spin"></span>正在测速优选…已用 ${sec} 秒，通常需要几分钟。`
+    }
+    tick()
+    const timer = window.setInterval(tick, 1000)
+    try {
+      const r = await api.quickScan()
+      window.clearInterval(timer)
+      if (r.ok) {
+        status.textContent =
+          r.message || `优选完成，已换上 ${r.count ?? ''} 个最快入口，订阅自动生效。`
+      } else {
+        status.textContent = `优选没成功：${r.error || '未知原因'}。默认节点仍可正常使用，可稍后再试。`
+      }
+    } catch (err) {
+      window.clearInterval(timer)
+      status.textContent = `优选没成功：${err instanceof Error ? err.message : String(err)}。默认节点仍可正常使用。`
+    } finally {
+      btn.disabled = false
+      btn.textContent = '再优选一次'
+    }
+  }
+
+  /* ---------------- App 内面板 ---------------- */
+
+  function showPanel(): void {
+    if (!home) return
+    root.innerHTML = `
+      <div class="su-wrap">${headerHtml()}
+        <div class="su-row" style="margin:14px 0">
+          <button type="button" class="su-btn ghost" id="suPanelBack" style="flex:0 0 auto">← 返回</button>
+          <button type="button" class="su-btn ghost" id="suCopyPanelPw" style="flex:0 0 auto">复制面板密码</button>
+          <button type="button" class="su-btn ghost" id="suPanelExternal" style="flex:0 0 auto">在浏览器打开</button>
+        </div>
+        <iframe class="su-panel-frame" id="suPanelFrame" src="${esc(home.panelUrl)}"
+          title="CFPilot 面板"></iframe>
+        <p class="su-hint">面板空白或登录不上时，点「在浏览器打开」兜底。</p>
+      </div>`
+    bindHeader()
+    root.querySelector('#suPanelBack')?.addEventListener('click', () => showHome())
+    root.querySelector('#suCopyPanelPw')?.addEventListener('click', async (e) => {
+      const ok = await copyText(home!.panelPassword)
+      ;(e.target as HTMLButtonElement).textContent = ok ? '已复制 ✓' : '复制失败'
+    })
+    root.querySelector('#suPanelExternal')?.addEventListener('click', () => {
+      void api.openExternal(home!.panelUrl)
+    })
+  }
+
+  /* ---------------- 启动判定 ---------------- */
+
+  async function boot(): Promise<void> {
+    root.innerHTML = `<div class="su-wrap"><div class="su-loading"><span class="su-spin"></span>正在准备…</div></div>`
+    try {
+      const cred = await api.credentialsState()
+      if (!cred.hasToken) {
+        showWelcome()
+        return
+      }
+      if (await loadHome()) {
+        showHome()
+        return
+      }
+      const deployed = await api.checkDeployed()
+      if (deployed.hasDeploy && (await loadHome())) {
+        showHome()
+        return
+      }
+      // 有令牌但没部署完：从设置步继续
+      accountId = cred.accountId || ''
+      showSettingsStep()
+    } catch {
+      // 判定失败不困住老用户：进高级模式，留返回按钮
+      enterAdvanced()
+    }
+  }
+
+  void boot()
+}
