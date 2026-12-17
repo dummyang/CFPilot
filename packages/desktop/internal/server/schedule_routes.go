@@ -584,19 +584,12 @@ func (s *Server) pushPoolToPanel(ctx context.Context, profileID string, entries 
 		return 0, fmt.Errorf("找不到面板密码，请先在部署页填写并保存")
 	}
 
-	// 现取一次性令牌（10 分钟有效，点按钮时才取不会过期）。
-	tok := scan.FetchScannerToken(ctx, host, password, 25*time.Second)
-	if tok.Proxy != "" {
-		s.logf("面板登录经代理：" + tok.Proxy)
-	}
-	if !tok.OK {
-		return 0, fmt.Errorf("%s", tok.Error)
-	}
 	lines := schedule.CopyLines(entries)
-	res := scan.PostResults(ctx, scan.DefaultCallbackURL(host), tok.Token, lines, mode, 20*time.Second)
+	// 面板优先，网络层失败改走 KV 直写兜底（见 push_preferred.go）。
+	res := s.pushPreferredIPs(ctx, profile, host, password, lines, mode, scan.TargetLocal)
 	if !res.OK {
 		return 0, fmt.Errorf("%s", res.Error)
 	}
-	s.logLevel(fmt.Sprintf("已回填 %d 条到面板的「手动优选 IP」（%s）", len(lines), mode), "ok")
+	s.logLevel(fmt.Sprintf("已回填 %d 条到「手动优选 IP」（%s，经%s）", len(lines), mode, res.Via), "ok")
 	return len(lines), nil
 }

@@ -82,6 +82,11 @@ type QuickScanResult struct {
 	Panel   string `json:"panel,omitempty"`
 	Message string `json:"message,omitempty"`
 	Error   string `json:"error,omitempty"`
+	// Via 是回填实际走的通路："panel" 面板 API / "kv" Cloudflare 直写兜底。
+	Via string `json:"via,omitempty"`
+	// ErrorKind 供简单模式把失败翻译成人话（如 "push" 回填失败），
+	// Error 原文保留给日志与高级模式。
+	ErrorKind string `json:"errorKind,omitempty"`
 }
 
 // QuickScanAccount 是托盘「一键优选 IP」子菜单需要的账号摘要。
@@ -365,25 +370,23 @@ func (s *Server) runQuickScanFor(ctx context.Context, profile *store.Profile, on
 	// 卡在「WS 校验 120/120 · 100%」会让人以为程序停了。
 	reportQuickScanProgress(onProgress, scan.Progress{Stage: "push", Message: "正在回填面板"})
 
-	tok := scan.FetchScannerToken(scanCtx, panelHost, panelPassword, 25*time.Second)
-	if tok.Proxy != "" {
-		s.logf("面板登录经代理：" + tok.Proxy)
-	}
-	if !tok.OK {
-		return QuickScanResult{OK: false, Error: "获取面板令牌失败：" + tok.Error}
-	}
-
 	lines := make([]string, 0, len(summary.Entries))
 	for _, e := range summary.Entries {
 		lines = append(lines, fmt.Sprintf("%s:%d#%s", scan.FormatHost(e.IP), e.Port, preferredRemark(e)))
 	}
-	pushRes := scan.PostResults(scanCtx, scan.DefaultCallbackURL(panelHost), tok.Token, lines, "replace", 20*time.Second)
+	// 面板优先、网络层失败改走 Cloudflare 直写 KV（见 push_preferred.go）：
+	// 无自定义域名时控制面 pages.dev 直连可能被阻断，优选结果不能白跑。
+	pushRes := s.pushPreferredIPs(scanCtx, profile, panelHost, panelPassword, lines, "replace", scan.TargetLocal)
 	if !pushRes.OK {
-		return QuickScanResult{OK: false, Error: "回填失败：" + pushRes.Error}
+		s.logLevel("回填失败："+pushRes.Error, "err")
+		return QuickScanResult{OK: false, Error: "回填失败：" + pushRes.Error, ErrorKind: "push"}
 	}
 	reportQuickScanProgress(onProgress, scan.Progress{Stage: "push", Done: 1, Total: 1, Message: "回填完成"})
 
-	msg := fmt.Sprintf("优选 IP 成功，共有 %d 个优选 IP 已填入面板", len(lines))
+	msg := fmt.Sprintf("优选完成，%d 个优选 IP 已写入订阅，重新扫码或刷新订阅即可生效。", len(lines))
+	if pushRes.Via == "kv" {
+		msg = fmt.Sprintf("优选完成，%d 个优选 IP 已写入订阅（面板地址连不上，已改走 Cloudflare 直写），重新扫码或刷新订阅即可生效。", len(lines))
+	}
 	s.logLevel(msg, "ok")
 
 	return QuickScanResult{
@@ -392,6 +395,7 @@ func (s *Server) runQuickScanFor(ctx context.Context, profile *store.Profile, on
 		Host:    host,
 		Panel:   panelHost,
 		Message: msg,
+		Via:     pushRes.Via,
 	}
 }
 

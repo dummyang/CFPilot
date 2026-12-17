@@ -35,6 +35,14 @@ type CallbackResult struct {
 	OK     bool
 	Status int
 	Error  string
+	// NetErr 表示失败发生在网络层（连不上/握手超时），面板没有答复。
+	// HTTP 4xx/5xx 时为 false —— 服务端明确拒绝，调用方不得换通路绕过。
+	NetErr bool
+	// 面板成功响应里的计数（count/added/invalid/overLimit）。
+	Count     int
+	Added     int
+	Invalid   int
+	OverLimit int
 	// Proxy 是本次实际使用的代理来源（空 = 直连）。
 	//
 	// 为什么要带出来：用户「明明开了代理」却出问题时，
@@ -93,24 +101,28 @@ func PostResultsTo(ctx context.Context, callbackURL, token string, entries []str
 	// 既浪费 8 秒握手超时，也等于「配了但没用上」，真机就是这么暴露出来的。
 	// 而且失败时不偷偷回落直连 —— 否则用户永远看不出代理配错了。
 	if manualPanelProxy() != "" {
-		res, _ := postResultsOnce(ctx, callbackURL, token, body, timeout, true)
+		res, netErr := postResultsOnce(ctx, callbackURL, token, body, timeout, true)
+		res.NetErr = netErr != nil
 		return res
 	}
 
 	res, netErr := postResultsOnce(ctx, callbackURL, token, body, timeout, false)
 	if netErr == nil || !shouldRetryViaProxy(ctx, netErr) {
+		res.NetErr = netErr != nil
 		return res
 	}
 	// 直连在网络层就失败了（典型：TLS handshake timeout）→ 换已配置的代理再来一次
 	retry, retryErr := postResultsOnce(ctx, callbackURL, token, body, timeout, true)
 	if retry.Error == msgNoSystemProxy {
 		// 没有代理可试 —— 报直连的真实原因，别让用户以为是代理的问题
+		res.NetErr = true
 		return res
 	}
 	if retryErr == nil {
+		// retryErr==nil 说明拿到了服务端答复（成功或明确拒绝），非网络层失败
 		return retry
 	}
-	return CallbackResult{Error: netErr.Error() + "（已尝试经代理重试，仍未成功：" + retryErr.Error() + "）"}
+	return CallbackResult{NetErr: true, Error: netErr.Error() + "（已尝试经代理重试，仍未成功：" + retryErr.Error() + "）"}
 }
 
 // postResultsOnce 发一次回填请求。viaProxy 为 true 时走已配置的代理。
@@ -156,7 +168,19 @@ func postResultsOnce(ctx context.Context, callbackURL, token string, body []byte
 		}
 		return CallbackResult{Status: res.StatusCode, Error: msg}, nil
 	}
-	return CallbackResult{OK: true, Status: res.StatusCode}, nil
+	out := CallbackResult{OK: true, Status: res.StatusCode}
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+	var parsed struct {
+		Count     int `json:"count"`
+		Added     int `json:"added"`
+		Invalid   int `json:"invalid"`
+		OverLimit int `json:"overLimit"`
+	}
+	if json.Unmarshal(raw, &parsed) == nil {
+		out.Count, out.Added, out.Invalid, out.OverLimit =
+			parsed.Count, parsed.Added, parsed.Invalid, parsed.OverLimit
+	}
+	return out, nil
 }
 
 // DefaultCallbackURL 由数据面/控制面域名推导回填地址。

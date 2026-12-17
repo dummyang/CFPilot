@@ -166,6 +166,10 @@ interface QuickScanResult {
   /** 给用户看的成功提示 */
   message?: string
   error?: string
+  /** 回填通路：panel 面板 API / kv Cloudflare 直写兜底 */
+  via?: string
+  /** 失败类别（如 push 回填失败），简单模式据此翻译成人话 */
+  errorKind?: string
 }
 
 /** 一个已部署的盲中继 / 云监测台实例（Go internal/edge.Instance，与 CLI 同源） */

@@ -4,6 +4,7 @@ import {
   isPagesDevHost,
   isScanProgressStale,
   parseSimpleScanLog,
+  simpleScanFailureMessage,
 } from '../src/simple-ui'
 
 describe('parseSimpleScanLog', () => {
@@ -55,5 +56,23 @@ describe('pages.dev host precheck', () => {
     expect(isPagesDevHost('cpdata.pages.dev')).toBe(true)
     expect(isPagesDevHost('node.example.com')).toBe(false)
     expect(isPagesDevHost('')).toBe(false)
+  })
+})
+
+describe('push failure message', () => {
+  it('humanizes push failure without leaking raw TLS error', () => {
+    const msg = simpleScanFailureMessage({
+      ok: false,
+      errorKind: 'push',
+      error: '回填失败：Post "https://example.pages.dev/api/v1/preferred-ips": net/http: TLS handshake timeout',
+    })
+    expect(msg).toContain('没能写入订阅')
+    expect(msg).not.toContain('TLS')
+    expect(msg).not.toContain('pages.dev')
+  })
+
+  it('keeps other errors readable', () => {
+    const msg = simpleScanFailureMessage({ ok: false, error: '没有找到可用的 IP' })
+    expect(msg).toContain('没有找到可用的 IP')
   })
 })

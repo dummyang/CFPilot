@@ -38,6 +38,8 @@ type TokenResult struct {
 	Status int
 	// Proxy 是本次实际使用的代理来源（空 = 直连）。
 	Proxy string
+	// NetErr 表示失败发生在网络层（面板没答复）；HTTP 拒绝时为 false。
+	NetErr bool
 }
 
 // FetchScannerToken 用面板密码登录并获取一次性扫描令牌。
@@ -66,21 +68,22 @@ func FetchScannerToken(ctx context.Context, baseURL, password string, timeout ti
 
 	// 用户显式设置了代理 → 第一次就走它（理由见 callback.go 的说明）。
 	if manualPanelProxy() != "" {
-		res, _ := fetchScannerTokenOnce(ctx, baseURL, password, timeout, true)
+		res, netErr := fetchScannerTokenOnce(ctx, baseURL, password, timeout, true)
+		res.NetErr = netErr != nil
 		return res
 	}
 
 	res, netErr := fetchScannerTokenOnce(ctx, baseURL, password, timeout, false)
 	if netErr == nil || !shouldRetryViaProxy(ctx, netErr) {
+		res.NetErr = netErr != nil
 		return res
 	}
 	retry, retryErr := fetchScannerTokenOnce(ctx, baseURL, password, timeout, true)
 	if retry.Error == msgNoSystemProxy {
+		res.NetErr = true
 		return res
 	}
-	if retryErr == nil {
-		return retry
-	}
+	retry.NetErr = retryErr != nil
 	return retry
 }
 

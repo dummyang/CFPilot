@@ -990,14 +990,7 @@ func (s *Server) handleScanPushResults(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// ---- 2. 现取临时令牌 ----
-	tok := scan.FetchScannerToken(ctx, host, password, 25*time.Second)
-	if !tok.OK {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": tok.Error})
-		return
-	}
-
-	// ---- 3. 回填 ----
+	// ---- 2+3. 取令牌并回填（面板优先，网络层失败改走 KV 直写兜底）----
 	//
 	// target 决定写进哪个池子：
 	//   local —— 本地优选池（订阅的 L1 来源）
@@ -1006,17 +999,11 @@ func (s *Server) handleScanPushResults(w http.ResponseWriter, r *http.Request) {
 	if req.Target == string(scan.TargetRelay) {
 		target = scan.TargetRelay
 	}
-	url := scan.DefaultCallbackURL(host)
-	res := scan.PostResultsTo(ctx, url, tok.Token, req.Lines, req.Mode, target, 20*time.Second)
-	if res.Proxy != "" {
-		s.logf("回填经代理：" + res.Proxy)
-	}
+	res := s.pushPreferredIPs(ctx, profile, host, password, req.Lines, req.Mode, target)
 	if !res.OK {
 		msg := "回填失败：" + res.Error
-		// pages.dev 在部分网络不可达（真机：TLS handshake timeout）。
-		// 这种情况下唯一的解法是给控制面绑自定义域名，所以直接说出来。
 		if strings.Contains(host, ".pages.dev") {
-			msg += "（回填目标是控制面的 pages.dev 生产域名，部分网络会被阻断；请给控制面项目绑定自定义域名后重试，数据面域名不能用于面板接口）"
+			msg += "（控制面是 pages.dev 生产域名，部分网络会被阻断；已尝试改走 Cloudflare 直写仍失败，请检查 API Token 是否含 KV 编辑权限，或给控制面绑定自定义域名后重试）"
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":    false,
@@ -1025,11 +1012,19 @@ func (s *Server) handleScanPushResults(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.logLevel(fmt.Sprintf("✅ 已回填 %d 条到面板的「手动优选 IP」", len(req.Lines)), "ok")
+	viaText := "面板"
+	if res.Via == "kv" {
+		viaText = "Cloudflare 直写（面板域名连不上）"
+	}
+	s.logLevel(fmt.Sprintf("✅ 已回填 %d 条到「手动优选 IP」（经%s）", len(req.Lines), viaText), "ok")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":    true,
-		"count": len(req.Lines),
-		"host":  host,
+		"ok":        true,
+		"count":     len(req.Lines),
+		"host":      host,
+		"via":       res.Via,
+		"added":     res.Added,
+		"invalid":   res.Invalid,
+		"overLimit": res.OverLimit,
 	})
 }
 

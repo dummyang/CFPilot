@@ -222,6 +222,17 @@ export function isPagesDevHost(host: string): boolean {
   return String(host || '').trim().toLowerCase().endsWith('.pages.dev')
 }
 
+/**
+ * 简单模式优选失败文案。回填失败（errorKind=push）不甩英文原文给小白：
+ * 优选本身已选出入口，只是没写进订阅，给可执行提示；原文在日志/高级模式。
+ */
+export function simpleScanFailureMessage(result: QuickScanResult): string {
+  if (result.errorKind === 'push') {
+    return '优选已选出入口，但没能写入订阅。默认节点仍可正常使用；请检查网络后重试，或到高级模式查看日志。'
+  }
+  return `优选没成功：${result.error || '未知原因'}。默认节点仍可正常使用，可稍后再试。`
+}
+
 export function isAlreadyRunningScanError(error: string): boolean {
   return String(error || '').includes('已有扫描正在进行')
 }
@@ -531,7 +542,7 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
       <details class="su-optional">
         <summary>我有自己的域名（可选，不填也能用）</summary>
         <p class="su-hint" style="margin-bottom:8px">域名需已托管在当前 Cloudflare 账号下。
-        不填则使用 Cloudflare 提供的免费地址，功能完全一样。</p>
+        不填也能部署、扫码即用，优选结果会自动写入订阅；有自己的域名，优选更快更稳。</p>
         <input class="su-input" id="suDomain" type="text" autocomplete="off"
           placeholder="如 node.example.com" />
       </details>
@@ -1213,7 +1224,7 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
         /* 校对失败按原错误收尾 */
       }
     }
-    finishScan('failed', `优选没成功：${error || '未知原因'}。默认节点仍可正常使用，可稍后再试。`)
+    finishScan('failed', simpleScanFailureMessage(result))
   }
 
   /* ---------------- 启动判定 ---------------- */
