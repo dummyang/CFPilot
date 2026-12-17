@@ -385,7 +385,7 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
       2,
       `
       <div class="su-h">粘贴刚才复制的令牌</div>
-      <p class="su-p">令牌只保存在这台电脑上，用来把节点部署到你的账户。</p>
+      <p class="su-p">令牌只保存在这台设备上，用来把节点部署到你的账户。</p>
       ${error ? `<div class="su-err">${esc(error)}</div>` : ''}
       <input class="su-input" id="suToken" type="password" autocomplete="off"
         placeholder="在这里粘贴令牌" />
@@ -393,6 +393,7 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
         <button type="button" class="su-btn ghost" id="suPaste">从剪贴板粘贴</button>
         <button type="button" class="su-btn" id="suTokenNext">下一步</button>
       </div>
+      <p class="su-hint" id="suPasteHint" hidden>读不到剪贴板：长按上面的输入框，点「粘贴」即可。</p>
       <div class="su-escape"><button type="button" class="su-link" id="suBack1">← 上一步</button></div>`
     )
     const input = root.querySelector<HTMLInputElement>('#suToken')!
@@ -402,6 +403,8 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
       try {
         input.value = (await navigator.clipboard.readText()).trim()
       } catch {
+        const hint = root.querySelector<HTMLElement>('#suPasteHint')
+        if (hint) hint.hidden = false
         input.focus()
       }
     })
@@ -883,7 +886,7 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
         <div class="su-home">
           <div class="su-card">
             <h2>我的订阅</h2>
-            <p class="su-p">手机或电脑客户端扫码 / 粘贴链接即可导入。</p>
+            <p class="su-p">点「复制订阅链接」粘进代理客户端即可导入；二维码可供另一台设备扫码。</p>
             ${qr ? `<div class="su-qr">${qr}</div>` : ''}
             ${
               home.subscriptionUrl
@@ -912,7 +915,7 @@ export function initSimpleUi(switchPage: (name: string) => void): void {
               <button type="button" class="su-btn ghost" id="suScanStop" hidden>停止优选</button>
             </div>
             <button type="button" class="su-link" id="suScanLogs" hidden>去高级模式看日志 →</button>
-            <p class="su-hint">优选时请先关掉代理软件，测的才是你本地到入口的真实质量。</p>
+            <p class="su-hint">优选时请先关掉代理软件，保持 App 打开、别切换网络，测的才是你本地到入口的真实质量。</p>
           </div>
         </div>
       </div>`
